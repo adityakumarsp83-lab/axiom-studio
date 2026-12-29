@@ -1,0 +1,25 @@
+# Python & uv
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Node & Vite
+node_modules/
+frontend/dist/
+*.log
+
+# PySR / Julia & Local Model Weights
+*.jl
+hall_of_fame*.csv*
+models/
+*.gguf
+*.onnx
+*.bin
+
+# Environment & OS
+.env
+.env.local
+.DS_Store
+.vscode/
