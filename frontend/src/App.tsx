@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   LiveGraph,
   type OverlayCurve,
@@ -61,6 +61,47 @@ interface DiscoverResponse {
   voice_summary: string;
 }
 
+interface CommandResponse {
+  understood: boolean;
+  intent: string;
+  parser: string;
+  updates: {
+    domain?: Domain;
+    before?: string;
+    after?: string;
+    expression?: string;
+    params?: { a?: number; b?: number };
+    k?: number;
+    pane2_tab?: Pane2Tab;
+    select_all?: boolean;
+  };
+  verify_result: VerifyResponse | null;
+  sweep_result: SweepResponse | null;
+  discover_result: DiscoverResponse | null;
+  voice_summary: string;
+}
+
+interface SpeechRecognitionResultLike {
+  readonly 0: { readonly transcript: string };
+}
+interface SpeechRecognitionEventLike {
+  readonly results: { readonly 0: SpeechRecognitionResultLike };
+}
+interface SpeechRecognitionErrorEventLike {
+  readonly error: string;
+}
+interface SpeechRecognitionLike {
+  lang: string;
+  interimResults: boolean;
+  maxAlternatives: number;
+  onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((ev: SpeechRecognitionErrorEventLike) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+
 const PALETTE = [
   '#38bdf8',
   '#f472b6',
@@ -90,6 +131,13 @@ const PRESETS: Record<string, { label: string; text: string; variable: string }>
   },
 };
 
+const QUICK_COMMANDS = [
+  'what if a becomes negative 2 and b is 3',
+  'check if x^2 = 4 gives x = 2',
+  'switch to complex and plot sqrt(x)',
+  'curve family for (0,3) (1,6) (2,12) (3,24) (4,48)',
+];
+
 function parsePointsText(text: string): { x: number; y: number; status: 'ok' }[] {
   const rows = text
     .split(/[\n;]+/)
@@ -111,6 +159,15 @@ function parsePointsText(text: string): { x: number; y: number; status: 'ok' }[]
     parsed.push({ x, y, status: 'ok' });
   }
   return parsed;
+}
+
+function getSpeechCtor(): SpeechRecognitionCtor | null {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
 }
 
 export default function App() {
@@ -140,6 +197,28 @@ export default function App() {
   const [overlayCurves, setOverlayCurves] = useState<OverlayCurve[]>([]);
   const [overlayErr, setOverlayErr] = useState<string | null>(null);
 
+  // Stage 4: Voice & What-If Command Bar
+  const [commandText, setCommandText] = useState('');
+  const [commandRunning, setCommandRunning] = useState(false);
+  const [commandErr, setCommandErr] = useState<string | null>(null);
+  const [voiceStatus, setVoiceStatus] = useState<{
+    intent: string;
+    parser: string;
+    summary: string;
+    understood: boolean;
+  } | null>(null);
+  const [speakEnabled, setSpeakEnabled] = useState(true);
+  const [listening, setListening] = useState(false);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+
+  function speakText(text: string) {
+    if (!speakEnabled || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.rate = 1.02;
+    window.speechSynthesis.speak(utter);
+  }
+
   async function runVerify() {
     setVerifyErr(null);
     try {
@@ -150,12 +229,152 @@ export default function App() {
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.detail || 'Verify failed');
-      setVerifyRes(json);
+      const data = json as VerifyResponse;
+      setVerifyRes(data);
+      speakText(data.voice_summary);
     } catch (e) {
       setVerifyErr(e instanceof Error ? e.message : 'Error');
       setVerifyRes(null);
     }
   }
+
+  async function runCommand(rawText: string) {
+    const text = rawText.trim();
+    if (!text) return;
+
+    setCommandRunning(true);
+    setCommandErr(null);
+    setVerifyErr(null);
+    setSweepErr(null);
+    setDiscoverErr(null);
+
+    try {
+      const res = await fetch('/api/v1/assistant/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          command: text,
+          expression: expr,
+          variable: pane2Tab === 'family' ? (familyVar.trim() || 'x') : 'x',
+          params: { a: paramA, b: paramB },
+          k: paramK,
+          domain,
+          start: -5,
+          end: 5,
+          steps: 41,
+        }),
+      });
+      const json = (await res.json()) as CommandResponse & { detail?: string };
+      if (!res.ok) throw new Error(json.detail || 'Command failed');
+
+      setVoiceStatus({
+        intent: json.intent,
+        parser: json.parser,
+        summary: json.voice_summary,
+        understood: json.understood,
+      });
+
+      const upd = json.updates;
+      if (upd.domain) setDomain(upd.domain);
+      if (upd.before !== undefined) setBefore(upd.before);
+      if (upd.after !== undefined) setAfter(upd.after);
+      if (upd.expression) setExpr(upd.expression);
+      if (upd.params?.a !== undefined) setParamA(upd.params.a);
+      if (upd.params?.b !== undefined) setParamB(upd.params.b);
+      if (upd.k !== undefined) setParamK(upd.k);
+      if (upd.pane2_tab) setPane2Tab(upd.pane2_tab);
+
+      if (json.verify_result) setVerifyRes(json.verify_result);
+      if (json.sweep_result) setSweepRes(json.sweep_result);
+
+      if (json.discover_result) {
+        const disc = json.discover_result;
+        setDiscoverRes(disc);
+        setPointsText(disc.input_points.map((p) => `${p.x}, ${p.y}`).join('\n'));
+        if (upd.select_all) {
+          const allIds = [
+            ...disc.candidates.map((c) => c.id),
+            ...(disc.generalized_family?.variants.map((v) => v.id) ?? []),
+          ];
+          setSelectedIds(allIds);
+        } else {
+          const exactIds = disc.candidates.filter((c) => c.exact).map((c) => c.id);
+          setSelectedIds(exactIds.length > 0 ? exactIds : disc.candidates.slice(0, 2).map((c) => c.id));
+        }
+      } else if (upd.select_all && discoverRes) {
+        const allIds = [
+          ...discoverRes.candidates.map((c) => c.id),
+          ...(discoverRes.generalized_family?.variants.map((v) => v.id) ?? []),
+        ];
+        setSelectedIds(allIds);
+      }
+
+      speakText(json.voice_summary);
+    } catch (e) {
+      setCommandErr(e instanceof Error ? e.message : 'Command error');
+    } finally {
+      setCommandRunning(false);
+    }
+  }
+
+  // Keep latest runCommand accessible inside Web Speech callbacks
+  const runCommandRef = useRef(runCommand);
+  runCommandRef.current = runCommand;
+
+  function handleCommandSubmit(e: FormEvent) {
+    e.preventDefault();
+    void runCommand(commandText);
+  }
+
+  function toggleMic() {
+    if (listening && recognitionRef.current) {
+      recognitionRef.current.stop();
+      setListening(false);
+      return;
+    }
+
+    const Ctor = getSpeechCtor();
+    if (!Ctor) {
+      setCommandErr('Voice input is not supported in this browser. Open http://localhost:5173 in Chrome or type a command.');
+      return;
+    }
+
+    setCommandErr(null);
+    const rec = new Ctor();
+    rec.lang = 'en-US';
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+
+    rec.onresult = (ev) => {
+      const transcript = ev.results[0][0].transcript;
+      setCommandText(transcript);
+      void runCommandRef.current(transcript);
+    };
+    rec.onerror = (ev) => {
+      if (ev.error === 'not-allowed') {
+        setCommandErr('Microphone access denied. Allow mic permission in Chrome or type your command.');
+      } else if (ev.error !== 'aborted') {
+        setCommandErr(`Voice error: ${ev.error}`);
+      }
+      setListening(false);
+    };
+    rec.onend = () => {
+      setListening(false);
+    };
+
+    recognitionRef.current = rec;
+    setListening(true);
+    rec.start();
+  }
+
+  useEffect(() => {
+    return () => {
+      recognitionRef.current?.stop();
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -206,7 +425,6 @@ export default function App() {
       if (!res.ok) throw new Error(json.detail || 'Discovery failed');
       setDiscoverRes(json);
 
-      // Default: select every exact candidate match so comparison shows immediately
       const exactIds = json.candidates.filter((c) => c.exact).map((c) => c.id);
       setSelectedIds(exactIds.length > 0 ? exactIds : json.candidates.slice(0, 2).map((c) => c.id));
     } catch (e) {
@@ -279,7 +497,6 @@ export default function App() {
     );
   }
 
-  // Fetch multi-curve overlay points whenever selection, discovery result, or k changes
   useEffect(() => {
     if (pane2Tab !== 'family' || !discoverRes || selectedIds.length === 0) {
       setOverlayCurves([]);
@@ -352,19 +569,89 @@ export default function App() {
   return (
     <div className="shell">
       <header className="topbar">
-        <strong>Axiom Studio · Stage 3</strong>
-        <div className="domains">
-          {(['real', 'positive', 'complex'] as Domain[]).map((d) => (
+        <strong>Axiom Studio · Stage 4</strong>
+        <div className="topbar-right">
+          <button
+            className={`chip-btn ${speakEnabled ? 'tts-on' : ''}`}
+            onClick={() => {
+              const next = !speakEnabled;
+              setSpeakEnabled(next);
+              if (!next && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+                window.speechSynthesis.cancel();
+              }
+            }}
+          >
+            {speakEnabled ? 'Voice: ON' : 'Voice: OFF'}
+          </button>
+          <div className="domains">
+            {(['real', 'positive', 'complex'] as Domain[]).map((d) => (
+              <button
+                key={d}
+                className={domain === d ? 'active' : ''}
+                onClick={() => setDomain(d)}
+              >
+                {d}
+              </button>
+            ))}
+          </div>
+        </div>
+      </header>
+
+      <section className="command-bar">
+        <form className="command-form" onSubmit={handleCommandSubmit}>
+          <input
+            value={commandText}
+            onChange={(e) => setCommandText(e.target.value)}
+            placeholder='Try: "what if a becomes negative 2 and b is 3" or "check if x^2 = 4 gives x = 2"'
+          />
+          <button
+            type="button"
+            className={`btn mic-btn ${listening ? 'listening' : ''}`}
+            onClick={toggleMic}
+          >
+            {listening ? 'Stop Mic' : 'Mic'}
+          </button>
+          <button type="submit" className="btn" disabled={commandRunning}>
+            {commandRunning ? 'Running...' : 'Run'}
+          </button>
+        </form>
+
+        <div className="preset-row">
+          {QUICK_COMMANDS.map((sample) => (
             <button
-              key={d}
-              className={domain === d ? 'active' : ''}
-              onClick={() => setDomain(d)}
+              key={sample}
+              type="button"
+              className="chip-btn"
+              onClick={() => {
+                setCommandText(sample);
+                void runCommand(sample);
+              }}
             >
-              {d}
+              {sample}
             </button>
           ))}
         </div>
-      </header>
+
+        {commandErr && <div className="err">{commandErr}</div>}
+
+        {voiceStatus && (
+          <div className={`voice-bar ${voiceStatus.understood ? 'ok' : 'miss'}`}>
+            <span className="pill-meta">
+              {voiceStatus.intent} · {voiceStatus.parser}
+            </span>
+            <span>{voiceStatus.summary}</span>
+            {speakEnabled && (
+              <button
+                type="button"
+                className="chip-btn"
+                onClick={() => speakText(voiceStatus.summary)}
+              >
+                Replay
+              </button>
+            )}
+          </div>
+        )}
+      </section>
 
       <main className="grid">
         {/* Pane 1: Watchdog */}
@@ -378,7 +665,9 @@ export default function App() {
             After
             <input value={after} onChange={(e) => setAfter(e.target.value)} />
           </label>
-          <button className="btn" onClick={runVerify}>Audit Step</button>
+          <button className="btn" onClick={() => void runVerify()}>
+            Audit Step
+          </button>
 
           {verifyErr && <div className="err">{verifyErr}</div>}
 
