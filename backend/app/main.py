@@ -3,6 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
+from app.engines.pattern import discover_pattern
 from app.engines.watchdog import DomainType, run_example_sweep, verify_step
 
 app = FastAPI(title="Axiom Studio Engine", version="0.2.0")
@@ -30,6 +31,34 @@ class SweepRequest(BaseModel):
     steps: int = Field(9, ge=2, le=500)
     params: dict[str, float] = Field(default_factory=dict)
     domain: DomainType = "real"
+
+
+class PointInput(BaseModel):
+    x: float | None = Field(default=None, examples=[0])
+    y: float | None = Field(default=None, examples=[3])
+    status: str = Field(default="ok", examples=["ok"])
+
+
+class DiscoverPatternRequest(BaseModel):
+    points: list[PointInput]
+    variable: str = "x"
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "points": [
+                        {"x": 0, "y": 3, "status": "ok"},
+                        {"x": 1, "y": 6, "status": "ok"},
+                        {"x": 2, "y": 12, "status": "ok"},
+                        {"x": 3, "y": 24, "status": "ok"},
+                        {"x": 4, "y": 48, "status": "ok"},
+                    ],
+                    "variable": "x",
+                }
+            ]
+        }
+    }
 
 
 @app.get("/", include_in_schema=False)
@@ -64,3 +93,12 @@ def api_example_sweep(req: SweepRequest):
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Sweep error: {exc}") from exc
+
+
+@app.post("/api/v1/patterns/discover")
+def api_discover_pattern(req: DiscoverPatternRequest):
+    try:
+        raw_points = [p.model_dump() for p in req.points]
+        return discover_pattern(raw_points, variable=req.variable)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Pattern discovery error: {exc}") from exc
